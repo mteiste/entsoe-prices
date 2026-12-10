@@ -42,6 +42,22 @@ def _compute_window(now_local: datetime) -> tuple[datetime, datetime, datetime]:
     )
 
 
+def _complete_cover(
+    points: list[PricePoint], start: datetime, end: datetime
+) -> list[PricePoint] | None:
+    """Return points inside [start, end) if they cover it without gaps, else None."""
+    inside = sorted(
+        (point for point in points if start <= point.start < end),
+        key=lambda p: p.start,
+    )
+    expected = start
+    for point in inside:
+        if point.start != expected:
+            return None
+        expected = point.end
+    return inside if expected >= end else None
+
+
 class EntsoeDataUpdateCoordinator(DataUpdateCoordinator[list[PricePoint]]):
     """Fetches and caches today's and tomorrow's day-ahead prices."""
 
@@ -58,17 +74,25 @@ class EntsoeDataUpdateCoordinator(DataUpdateCoordinator[list[PricePoint]]):
     async def _async_update_data(self) -> list[PricePoint]:
         today_start, tomorrow_start, tomorrow_end = _compute_window(dt_util.now())
 
-        try:
-            today_points = await self._client.async_get_prices(
-                self._area_code, today_start, tomorrow_start
-            )
-        except EntsoeAuthError as err:
-            raise ConfigEntryAuthFailed(str(err)) from err
-        except EntsoeApiError as err:
-            raise UpdateFailed(str(err)) from err
-        today_points = [
-            point for point in today_points if today_start <= point.start < tomorrow_start
-        ]
+        # Published day-ahead prices don't change, so once today is fully
+        # cached (from an earlier fetch of today, or of yesterday's
+        # "tomorrow") there is nothing to ask ENTSO-E for, and an outage
+        # there must not make the sensor unavailable.
+        today_points = _complete_cover(self.data or [], today_start, tomorrow_start)
+        if today_points is None:
+            try:
+                today_points = await self._client.async_get_prices(
+                    self._area_code, today_start, tomorrow_start
+                )
+            except EntsoeAuthError as err:
+                raise ConfigEntryAuthFailed(str(err)) from err
+            except EntsoeApiError as err:
+                raise UpdateFailed(str(err)) from err
+            today_points = [
+                point
+                for point in today_points
+                if today_start <= point.start < tomorrow_start
+            ]
 
         try:
             tomorrow_points = await self._client.async_get_prices(

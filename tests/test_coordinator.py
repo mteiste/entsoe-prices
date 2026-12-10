@@ -179,7 +179,8 @@ async def test_tomorrow_not_valid_when_cached_fallback_only_partially_covers_tom
     today_points = [_point(h, 10.0) for h in range(-3, 21)]
     cached_tail = [_point(21, 11.0)]
     client = AsyncMock()
-    client.async_get_prices.side_effect = [today_points, EntsoeApiError("timeout")]
+    # Today is fully cached, so the only request is for tomorrow.
+    client.async_get_prices.side_effect = [EntsoeApiError("timeout")]
     coordinator = EntsoeDataUpdateCoordinator(hass, client, "10YFI-1--------U")
     coordinator.data = today_points + cached_tail
     coordinator.tomorrow_valid = True
@@ -188,6 +189,7 @@ async def test_tomorrow_not_valid_when_cached_fallback_only_partially_covers_tom
 
     assert result == today_points + cached_tail
     assert coordinator.tomorrow_valid is False
+    assert client.async_get_prices.await_count == 1
 
 
 async def test_update_clips_and_deduplicates_overlapping_fetches(hass):
@@ -210,3 +212,78 @@ async def test_update_clips_and_deduplicates_overlapping_fetches(hass):
     assert by_start[_point(24, 0).start].price_eur_per_mwh == 12.0
     assert by_start[_point(30, 0).start].price_eur_per_mwh == 99.0
     assert coordinator.tomorrow_valid is True
+
+
+async def test_complete_cached_today_survives_outage(hass):
+    # 2026-12-10: ENTSO-E answered every request with HTTP 599 for hours.
+    # Today's prices were already cached and never change once published,
+    # so the update must not fail and the sensor must stay available.
+    today_points = [_point(h, 10.0) for h in range(24)]
+    client = AsyncMock()
+    client.async_get_prices.side_effect = EntsoeApiError("HTTP 599")
+    coordinator = EntsoeDataUpdateCoordinator(hass, client, "10YFI-1--------U")
+    coordinator.data = today_points
+
+    result = await coordinator._async_update_data()
+
+    assert result == today_points
+    assert coordinator.tomorrow_valid is False
+
+
+async def test_complete_cached_today_is_not_fetched_again(hass):
+    today_points = [_point(h, 10.0) for h in range(24)]
+    tomorrow_points = [_point(h, 12.0) for h in range(24, 48)]
+    client = AsyncMock()
+    client.async_get_prices.side_effect = [tomorrow_points]
+    coordinator = EntsoeDataUpdateCoordinator(hass, client, "10YFI-1--------U")
+    coordinator.data = today_points
+
+    result = await coordinator._async_update_data()
+
+    assert result == today_points + tomorrow_points
+    assert coordinator.tomorrow_valid is True
+    client.async_get_prices.assert_awaited_once_with(
+        "10YFI-1--------U",
+        datetime(2026, 10, 7, 0, tzinfo=UTC),
+        datetime(2026, 10, 8, 0, tzinfo=UTC),
+    )
+
+
+async def test_yesterdays_tomorrow_becomes_cached_today_after_midnight(
+    hass, fixed_now
+):
+    # Data fetched on 10-05 held 10-05 and 10-06; after midnight 10-06 is
+    # today and is complete, so only the new tomorrow (10-07) is requested.
+    yesterday = [_point(h, 9.0) for h in range(-24, 0)]
+    today_points = [_point(h, 10.0) for h in range(24)]
+    client = AsyncMock()
+    client.async_get_prices.side_effect = [EntsoeNoDataError("not published")]
+    coordinator = EntsoeDataUpdateCoordinator(hass, client, "10YFI-1--------U")
+    coordinator.data = yesterday + today_points
+
+    result = await coordinator._async_update_data()
+
+    assert result == today_points
+    assert client.async_get_prices.await_count == 1
+
+
+async def test_cached_today_with_a_gap_is_fetched_again(hass):
+    cached = [_point(h, 10.0) for h in range(24) if h != 13]
+    client = AsyncMock()
+    client.async_get_prices.side_effect = EntsoeApiError("HTTP 599")
+    coordinator = EntsoeDataUpdateCoordinator(hass, client, "10YFI-1--------U")
+    coordinator.data = cached
+
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_update_data()
+
+
+async def test_cached_today_missing_the_last_hour_is_fetched_again(hass):
+    cached = [_point(h, 10.0) for h in range(23)]
+    client = AsyncMock()
+    client.async_get_prices.side_effect = EntsoeApiError("HTTP 599")
+    coordinator = EntsoeDataUpdateCoordinator(hass, client, "10YFI-1--------U")
+    coordinator.data = cached
+
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_update_data()
