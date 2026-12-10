@@ -6,7 +6,30 @@ Assistant sensor, priced in c/kWh with optional VAT.
 
 ## Installation
 
-### Via HACS (recommended)
+### Via the Marketplace (Home Assistant 2026.11 and newer, recommended)
+
+Home Assistant 2026.11 replaced HACS with the built-in Marketplace. This
+integration isn't in its catalog, so add it from its GitHub link:
+
+1. Go to **Settings → Marketplace** (administrators only). On the first visit,
+   accept the community-content warning.
+2. In the upper-right corner, select **Add from link**.
+3. Under **GitHub link**, enter `mteiste/entsoe-prices` (or the full
+   `https://github.com/mteiste/entsoe-prices`) and select **Add**.
+4. Open the repository's page, select **Install**, check the version and
+   select **Install** again.
+5. Restart Home Assistant if a repair under **Settings → System → Repairs**
+   asks you to.
+
+Adding a repository from a link needs a connected GitHub account, because
+the Marketplace reads it directly from GitHub. If none is connected yet, the
+Marketplace asks you to connect one when you add the repository. Browsing
+and installing catalog content doesn't need one.
+
+Each release of this repository contains the `hacs.json` that the
+Marketplace requires. New releases show up under **Settings → Updates**.
+
+### Via HACS (Home Assistant 2026.10 and older)
 
 This integration isn't in the default HACS store, so it needs to be added as
 a custom repository first:
@@ -45,6 +68,12 @@ Each config entry creates one `sensor.electricity_price` entity:
 - **Attributes**: `raw_today`, `raw_tomorrow` (full price curves),
   `tomorrow_valid`, `next_hour_price`, `today_min`, `today_max`,
   `today_average`.
+
+Fetched prices are saved in Home Assistant's storage
+(`.storage/entsoe_prices.<entry id>`), so they survive a restart. If ENTSO-E
+can't be reached when Home Assistant starts, the sensor keeps working from
+the saved prices as long as they cover the current hour. Days that are over
+are dropped from the file.
 
 ## Development
 

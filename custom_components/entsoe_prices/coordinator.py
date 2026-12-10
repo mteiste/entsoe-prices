@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -19,6 +20,13 @@ from .api import (
 from .const import DEFAULT_SCAN_INTERVAL, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
+
+STORAGE_VERSION = 1
+
+
+def price_store(hass: HomeAssistant, entry_id: str) -> Store:
+    """Return the store that keeps one config entry's prices across restarts."""
+    return Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry_id}")
 
 
 def _compute_window(now_local: datetime) -> tuple[datetime, datetime, datetime]:
@@ -62,7 +70,11 @@ class EntsoeDataUpdateCoordinator(DataUpdateCoordinator[list[PricePoint]]):
     """Fetches and caches today's and tomorrow's day-ahead prices."""
 
     def __init__(
-        self, hass: HomeAssistant, client: EntsoeApiClient, area_code: str
+        self,
+        hass: HomeAssistant,
+        client: EntsoeApiClient,
+        area_code: str,
+        store: Store | None = None,
     ) -> None:
         super().__init__(
             hass, _LOGGER, name=DOMAIN, update_interval=DEFAULT_SCAN_INTERVAL
@@ -70,9 +82,47 @@ class EntsoeDataUpdateCoordinator(DataUpdateCoordinator[list[PricePoint]]):
         self._client = client
         self._area_code = area_code
         self.tomorrow_valid = False
+        self._store = store
+
+    async def async_load_saved(self) -> None:
+        """Start from the prices saved before the last restart, if any."""
+        if self._store is None:
+            return
+        saved = await self._store.async_load()
+        if not saved:
+            return
+        try:
+            self.data = [
+                PricePoint(
+                    start=dt_util.parse_datetime(item["start"], raise_on_error=True),
+                    end=dt_util.parse_datetime(item["end"], raise_on_error=True),
+                    price_eur_per_mwh=float(item["price"]),
+                )
+                for item in saved["points"]
+            ]
+        except (KeyError, TypeError, ValueError) as err:
+            _LOGGER.warning("Ignoring unreadable saved prices: %s", err)
 
     async def _async_update_data(self) -> list[PricePoint]:
-        today_start, tomorrow_start, tomorrow_end = _compute_window(dt_util.now())
+        points = await self._async_fetch()
+        if self._store is not None:
+            await self._store.async_save(
+                {
+                    "points": [
+                        {
+                            "start": point.start.isoformat(),
+                            "end": point.end.isoformat(),
+                            "price": point.price_eur_per_mwh,
+                        }
+                        for point in points
+                    ]
+                }
+            )
+        return points
+
+    async def _async_fetch(self) -> list[PricePoint]:
+        now = dt_util.now()
+        today_start, tomorrow_start, tomorrow_end = _compute_window(now)
 
         # Published day-ahead prices don't change, so once today is fully
         # cached (from an earlier fetch of today, or of yesterday's
@@ -87,7 +137,21 @@ class EntsoeDataUpdateCoordinator(DataUpdateCoordinator[list[PricePoint]]):
             except EntsoeAuthError as err:
                 raise ConfigEntryAuthFailed(str(err)) from err
             except EntsoeApiError as err:
-                raise UpdateFailed(str(err)) from err
+                # Prices saved before a restart (or a partial earlier fetch)
+                # are still right; serve them while they cover the current
+                # hour rather than making the sensor unavailable.
+                cached = [
+                    point for point in (self.data or []) if point.end > today_start
+                ]
+                if not any(point.start <= now < point.end for point in cached):
+                    raise UpdateFailed(str(err)) from err
+                _LOGGER.warning(
+                    "Fetching today's prices failed (%s); using cached prices", err
+                )
+                self.tomorrow_valid = bool(cached) and (
+                    max(point.end for point in cached) >= tomorrow_end
+                )
+                return cached
             today_points = [
                 point
                 for point in today_points

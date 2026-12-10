@@ -2,13 +2,14 @@
 from datetime import datetime, timezone
 from unittest.mock import patch
 
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import STATE_UNAVAILABLE
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
 )
 
-from custom_components.entsoe_prices.api import PricePoint
+from custom_components.entsoe_prices.api import EntsoeApiError, PricePoint
 from custom_components.entsoe_prices.const import CONF_API_KEY, CONF_AREA, CONF_VAT, DOMAIN
 
 UTC = timezone.utc
@@ -110,3 +111,109 @@ async def test_unload_entry_removes_sensor(hass):
     state = hass.states.get("sensor.electricity_price")
     assert state is not None
     assert state.state == STATE_UNAVAILABLE
+
+
+def _hour(hour: int, price: float) -> PricePoint:
+    start = datetime(2026, 10, 6, hour, tzinfo=UTC)
+    return PricePoint(start=start, end=start.replace(hour=hour + 1), price_eur_per_mwh=price)
+
+
+def _entry(hass) -> MockConfigEntry:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_API_KEY: "fake-key", CONF_AREA: "Finland (FI)", CONF_VAT: 24.0},
+    )
+    entry.add_to_hass(hass)
+    return entry
+
+
+async def test_fetched_prices_are_saved_to_storage(hass, hass_storage, freezer):
+    freezer.move_to(datetime(2026, 10, 6, 12, 30, tzinfo=UTC))
+    entry = _entry(hass)
+
+    with patch(
+        "custom_components.entsoe_prices.api.EntsoeApiClient.async_get_prices",
+        return_value=[_hour(12, 100.0)],
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    saved = hass_storage[f"{DOMAIN}.{entry.entry_id}"]["data"]["points"]
+    assert saved == [
+        {
+            "start": "2026-10-06T12:00:00+00:00",
+            "end": "2026-10-06T13:00:00+00:00",
+            "price": 100.0,
+        }
+    ]
+
+
+async def test_restart_during_outage_uses_saved_prices(hass, hass_storage, freezer):
+    # 2026-12-10: a restart while ENTSO-E answered HTTP 599 left the sensor
+    # unavailable for hours because prices were only kept in memory.
+    freezer.move_to(datetime(2026, 10, 6, 12, 30, tzinfo=UTC))
+    entry = _entry(hass)
+    hass_storage[f"{DOMAIN}.{entry.entry_id}"] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": f"{DOMAIN}.{entry.entry_id}",
+        "data": {
+            "points": [
+                {
+                    "start": "2026-10-06T12:00:00+00:00",
+                    "end": "2026-10-06T13:00:00+00:00",
+                    "price": 100.0,
+                }
+            ]
+        },
+    }
+
+    with patch(
+        "custom_components.entsoe_prices.api.EntsoeApiClient.async_get_prices",
+        side_effect=EntsoeApiError("HTTP 599"),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    state = hass.states.get("sensor.electricity_price")
+    assert state.state == "12.4"
+    assert state.attributes["raw_today"]
+
+
+async def test_unreadable_saved_prices_are_ignored(hass, hass_storage, freezer):
+    freezer.move_to(datetime(2026, 10, 6, 12, 30, tzinfo=UTC))
+    entry = _entry(hass)
+    hass_storage[f"{DOMAIN}.{entry.entry_id}"] = {
+        "version": 1,
+        "minor_version": 1,
+        "key": f"{DOMAIN}.{entry.entry_id}",
+        "data": {"points": [{"start": "garbage"}]},
+    }
+
+    with patch(
+        "custom_components.entsoe_prices.api.EntsoeApiClient.async_get_prices",
+        return_value=[_hour(12, 100.0)],
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert hass.states.get("sensor.electricity_price").state == "12.4"
+
+
+async def test_removing_entry_deletes_saved_prices(hass, hass_storage, freezer):
+    freezer.move_to(datetime(2026, 10, 6, 12, 30, tzinfo=UTC))
+    entry = _entry(hass)
+
+    with patch(
+        "custom_components.entsoe_prices.api.EntsoeApiClient.async_get_prices",
+        return_value=[_hour(12, 100.0)],
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        assert f"{DOMAIN}.{entry.entry_id}" in hass_storage
+
+        assert await hass.config_entries.async_remove(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert f"{DOMAIN}.{entry.entry_id}" not in hass_storage
