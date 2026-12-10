@@ -1,4 +1,4 @@
-.PHONY: setup test clean devrun
+.PHONY: setup test check-api clean devrun
 
 setup:
 	uv venv .venv
@@ -6,6 +6,14 @@ setup:
 
 test:
 	.venv/bin/python -m pytest -v
+
+# Live check: one real request for today's prices (key from ./APIKEY).
+# Override with: make check-api AREA=<EIC code> KEY_FILE=<path>
+AREA ?= 10YFI-1--------U
+KEY_FILE ?= APIKEY
+
+check-api:
+	.venv/bin/python scripts/check_api.py --area '$(AREA)' --key-file '$(KEY_FILE)'
 
 devrun:
 	mkdir -p dev_config/custom_components
