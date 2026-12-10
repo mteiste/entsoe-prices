@@ -274,12 +274,49 @@ async def test_cached_today_with_a_gap_is_fetched_again(hass):
     coordinator = EntsoeDataUpdateCoordinator(hass, client, "10YFI-1--------U")
     coordinator.data = cached
 
-    with pytest.raises(UpdateFailed):
-        await coordinator._async_update_data()
+    # The fetch is attempted; when it fails, the cached prices still cover
+    # the current hour (12:00), so they keep being served.
+    result = await coordinator._async_update_data()
+
+    client.async_get_prices.assert_awaited_once_with(
+        "10YFI-1--------U",
+        datetime(2026, 10, 6, 0, tzinfo=UTC),
+        datetime(2026, 10, 7, 0, tzinfo=UTC),
+    )
+    assert result == cached
 
 
 async def test_cached_today_missing_the_last_hour_is_fetched_again(hass):
     cached = [_point(h, 10.0) for h in range(23)]
+    full = [_point(h, 11.0) for h in range(24)]
+    client = AsyncMock()
+    client.async_get_prices.side_effect = [full, EntsoeNoDataError("not published")]
+    coordinator = EntsoeDataUpdateCoordinator(hass, client, "10YFI-1--------U")
+    coordinator.data = cached
+
+    result = await coordinator._async_update_data()
+
+    assert result == full
+
+
+async def test_outage_serves_cached_prices_covering_the_current_hour(hass):
+    # A restart during an outage starts from saved prices; when they cover
+    # the current hour the update must not fail even though today is not
+    # complete.
+    cached = [_point(h, 10.0) for h in range(10, 14)]
+    client = AsyncMock()
+    client.async_get_prices.side_effect = EntsoeApiError("HTTP 599")
+    coordinator = EntsoeDataUpdateCoordinator(hass, client, "10YFI-1--------U")
+    coordinator.data = cached
+
+    result = await coordinator._async_update_data()
+
+    assert result == cached
+    assert coordinator.tomorrow_valid is False
+
+
+async def test_outage_fails_when_cached_prices_miss_the_current_hour(hass):
+    cached = [_point(h, 10.0) for h in range(13, 24)]
     client = AsyncMock()
     client.async_get_prices.side_effect = EntsoeApiError("HTTP 599")
     coordinator = EntsoeDataUpdateCoordinator(hass, client, "10YFI-1--------U")
@@ -287,3 +324,16 @@ async def test_cached_today_missing_the_last_hour_is_fetched_again(hass):
 
     with pytest.raises(UpdateFailed):
         await coordinator._async_update_data()
+
+
+async def test_outage_fallback_drops_days_that_are_over(hass):
+    yesterday = [_point(h, 9.0) for h in range(-24, 0)]
+    cached = [_point(h, 10.0) for h in range(10, 14)]
+    client = AsyncMock()
+    client.async_get_prices.side_effect = EntsoeApiError("HTTP 599")
+    coordinator = EntsoeDataUpdateCoordinator(hass, client, "10YFI-1--------U")
+    coordinator.data = yesterday + cached
+
+    result = await coordinator._async_update_data()
+
+    assert result == cached

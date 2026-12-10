@@ -8,7 +8,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import EntsoeApiClient
 from .const import AREA_CODES, CONF_API_KEY, CONF_AREA, DOMAIN
-from .coordinator import EntsoeDataUpdateCoordinator
+from .coordinator import EntsoeDataUpdateCoordinator, price_store
 
 PLATFORMS = [Platform.SENSOR]
 
@@ -17,8 +17,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     session = async_get_clientsession(hass)
     client = EntsoeApiClient(session, entry.data[CONF_API_KEY])
     area_code = AREA_CODES[entry.data[CONF_AREA]]
-    coordinator = EntsoeDataUpdateCoordinator(hass, client, area_code)
+    coordinator = EntsoeDataUpdateCoordinator(
+        hass, client, area_code, price_store(hass, entry.entry_id)
+    )
 
+    await coordinator.async_load_saved()
     await coordinator.async_config_entry_first_refresh()
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
@@ -32,6 +35,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unloaded:
         hass.data[DOMAIN].pop(entry.entry_id, None)
     return unloaded
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    await price_store(hass, entry.entry_id).async_remove()
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
