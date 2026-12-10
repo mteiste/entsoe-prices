@@ -230,3 +230,41 @@ async def test_async_get_prices_raises_no_data_error_on_ack_document():
             datetime(2026, 10, 6, 22, 0, tzinfo=UTC),
             datetime(2026, 10, 7, 22, 0, tzinfo=UTC),
         )
+
+
+# Body ENTSO-E's gateway sent during the 2026-12-10 maintenance window.
+GATEWAY_TIMEOUT_599 = (
+    '{"uuAppErrorMap":{"uu-gateway-router/connectTimeout":'
+    '{"id":"f91bed27e7682b48c033c8ca33271eaa",'
+    '"timestamp":"2026-12-10T17:22:04.208Z","type":"error",'
+    '"message":"Unable to access service within time limit."}}}'
+)
+
+
+async def test_async_get_prices_reports_gateway_error_as_unavailable():
+    session = _FakeSession(_FakeResponse(599, GATEWAY_TIMEOUT_599))
+    client = EntsoeApiClient(session, "fake-key")
+
+    with pytest.raises(EntsoeApiError) as excinfo:
+        await client.async_get_prices(
+            "10YFI-1--------U",
+            datetime(2026, 12, 9, 23, 0, tzinfo=UTC),
+            datetime(2026, 12, 10, 23, 0, tzinfo=UTC),
+        )
+
+    message = str(excinfo.value)
+    assert "service unavailable (HTTP 599)" in message
+    assert "Unable to access service within time limit." in message
+    assert "XML" not in message
+
+
+async def test_async_get_prices_reports_server_error_with_unparseable_body():
+    session = _FakeSession(_FakeResponse(503, "<html>Service Unavailable"))
+    client = EntsoeApiClient(session, "fake-key")
+
+    with pytest.raises(EntsoeApiError, match=r"service unavailable \(HTTP 503\)$"):
+        await client.async_get_prices(
+            "10YFI-1--------U",
+            datetime(2026, 12, 9, 23, 0, tzinfo=UTC),
+            datetime(2026, 12, 10, 23, 0, tzinfo=UTC),
+        )

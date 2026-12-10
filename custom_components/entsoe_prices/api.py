@@ -1,6 +1,7 @@
 """ENTSO-E Transparency Platform API client."""
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -142,6 +143,27 @@ def _parse_response(xml_text: str) -> list[PricePoint]:
     return points
 
 
+def _server_error_message(status: int, body: str) -> str:
+    """Describe a 5xx reply, which ENTSO-E's gateway sends as JSON, not XML.
+
+    During outages and maintenance the gateway answers with e.g. HTTP 599
+    and a body like {"uuAppErrorMap": {"<code>": {"message": "..."}}}.
+    """
+    message = f"ENTSO-E service unavailable (HTTP {status})"
+    try:
+        error_map = json.loads(body)["uuAppErrorMap"]
+        details = [
+            entry["message"]
+            for entry in error_map.values()
+            if isinstance(entry, dict) and entry.get("message")
+        ]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        details = []
+    if details:
+        message += ": " + "; ".join(details)
+    return message
+
+
 class EntsoeApiClient:
     """Thin async client for the ENTSO-E Transparency Platform API."""
 
@@ -170,4 +192,6 @@ class EntsoeApiClient:
 
         if response.status in (401, 403):
             raise EntsoeAuthError("ENTSO-E rejected the API key")
+        if response.status >= 500:
+            raise EntsoeApiError(_server_error_message(response.status, text))
         return _parse_response(text)
