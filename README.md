@@ -80,6 +80,7 @@ are dropped from the file.
 ```bash
 make setup   # create .venv and install test dependencies into it
 make test    # run the test suite
+make check-api  # one live request to ENTSO-E: is the API up, is the key good?
 make clean   # remove .venv and __pycache__ dirs
 ```
 
@@ -98,7 +99,11 @@ root to `sys.path`, which this source tree relies on since it isn't
 pip-installed.
 
 No live network calls are made in the test suite; `EntsoeApiClient` is
-always mocked or faked. Tests that depend on wall-clock time use the
+always mocked or faked. To check the real API, `make check-api` asks for
+today's Finnish prices with the key in `./APIKEY` (git-ignored) and reports
+UP, KEY PROBLEM, NO DATA or DOWN / ERROR; it exits non-zero for anything
+but UP. Pick another zone or key with
+`make check-api AREA=<EIC code> KEY_FILE=<path>`. Tests that depend on wall-clock time use the
 `freezer` fixture (from `pytest-freezer`) to pin the clock rather than
 partially mocking individual `dt_util` calls — partial mocks have
 previously caused tests to pass only on specific calendar dates.
