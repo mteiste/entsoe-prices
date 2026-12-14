@@ -76,11 +76,13 @@ the saved prices as long as they cover the current hour. Days that are over
 are dropped from the file.
 
 The integration asks ENTSO-E for prices every hour. While tomorrow's prices
-are missing and due (from 12 hours before local midnight, 10:00 UTC in
-Finland), it asks every 15 minutes until they're complete. A failed fetch of
-tomorrow's prices is logged as a warning; a reply without them yet is logged
-at debug level. If ENTSO-E doesn't answer within 30 seconds, the next request
-waits longer (60 s, then at most 120 s), back to 30 s once it answers again.
+are missing and due (from 12 hours before local midnight: in Finland 10:00
+UTC in winter, 09:00 UTC in summer), it asks every 15 minutes until they're
+complete. A failed fetch of tomorrow's prices is logged as a warning; a reply
+without them yet is logged at debug level. If ENTSO-E doesn't answer within
+30 seconds, the next request waits longer (60 s, then at most 120 s). It goes
+back to 30 s once ENTSO-E answers again without a server error; after a
+server error (HTTP 5xx) it keeps the longer wait.
 
 ## Development
 
