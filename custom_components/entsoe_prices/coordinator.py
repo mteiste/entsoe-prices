@@ -174,16 +174,25 @@ class EntsoeDataUpdateCoordinator(DataUpdateCoordinator[list[PricePoint]]):
             self.tomorrow_valid = bool(tomorrow_points) and (
                 max(point.end for point in tomorrow_points) >= tomorrow_end
             )
+            if not self.tomorrow_valid:
+                _LOGGER.debug(
+                    "Tomorrow's prices not complete yet: got %d points for tomorrow",
+                    len(tomorrow_points),
+                )
         except EntsoeAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except EntsoeNoDataError:
             # Tomorrow's prices are typically published around 13:00 CET;
             # not having them yet is expected, not a failure.
+            _LOGGER.debug("Tomorrow's prices not published yet")
             tomorrow_points = []
             self.tomorrow_valid = False
-        except EntsoeApiError:
+        except EntsoeApiError as err:
             # A transient failure fetching tomorrow's (not-yet-guaranteed)
             # data must not take down an otherwise-successful update.
+            _LOGGER.warning(
+                "Fetching tomorrow's prices failed (%s); keeping cached prices", err
+            )
             tomorrow_points = [
                 point for point in (self.data or []) if point.start >= tomorrow_start
             ]

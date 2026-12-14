@@ -1,4 +1,5 @@
 """Tests for the ENTSO-E data update coordinator."""
+import logging
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
@@ -337,3 +338,55 @@ async def test_outage_fallback_drops_days_that_are_over(hass):
     result = await coordinator._async_update_data()
 
     assert result == cached
+
+
+LOGGER_NAME = "custom_components.entsoe_prices"
+
+
+async def test_tomorrow_fetch_failure_is_logged_as_warning(hass, caplog):
+    today_points = [_point(h, 10.0) for h in range(24)]
+    client = AsyncMock()
+    client.async_get_prices.side_effect = [today_points, EntsoeApiError("boom")]
+    coordinator = EntsoeDataUpdateCoordinator(hass, client, "10YFI-1--------U")
+
+    await coordinator._async_update_data()
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(
+        "tomorrow" in r.getMessage().lower() and "boom" in r.getMessage() for r in warnings
+    )
+
+
+async def test_tomorrow_not_published_is_not_a_warning(hass, caplog):
+    caplog.set_level(logging.DEBUG, logger=LOGGER_NAME)
+    today_points = [_point(h, 10.0) for h in range(24)]
+    client = AsyncMock()
+    client.async_get_prices.side_effect = [today_points, EntsoeNoDataError("x")]
+    coordinator = EntsoeDataUpdateCoordinator(hass, client, "10YFI-1--------U")
+
+    await coordinator._async_update_data()
+
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any(
+        r.levelno == logging.DEBUG and "tomorrow" in r.getMessage().lower()
+        for r in caplog.records
+    )
+
+
+async def test_incomplete_tomorrow_reply_logged_at_debug(hass, fixed_now, caplog):
+    caplog.set_level(logging.DEBUG, logger=LOGGER_NAME)
+    fixed_now.return_value = datetime(2026, 10, 6, 15, tzinfo=HELSINKI)
+    today_points = [_point(h, 10.0) for h in range(-3, 21)]
+    client = AsyncMock()
+    client.async_get_prices.side_effect = [today_points, [_point(21, 11.0)]]
+    coordinator = EntsoeDataUpdateCoordinator(hass, client, "10YFI-1--------U")
+
+    await coordinator._async_update_data()
+
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any(
+        r.levelno == logging.DEBUG
+        and "tomorrow" in r.getMessage().lower()
+        and "1 " in r.getMessage()
+        for r in caplog.records
+    )
