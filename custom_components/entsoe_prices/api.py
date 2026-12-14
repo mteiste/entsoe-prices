@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -11,9 +12,14 @@ import aiohttp
 
 API_URL = "https://web-api.tp.entsoe.eu/api"
 DOCUMENT_TYPE_DAY_AHEAD_PRICES = "A44"
-REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
+# Request timeout: starts at the default, doubles after each timeout up to
+# the maximum, and goes back to the default once ENTSO-E answers again.
+DEFAULT_TIMEOUT_SECONDS = 30
+MAX_TIMEOUT_SECONDS = 120
 
 UTC = timezone.utc
+
+_LOGGER = logging.getLogger(__name__)
 
 _RESOLUTION_RE = re.compile(r"^PT(\d+)M$")
 
@@ -32,6 +38,10 @@ class EntsoeNoDataError(EntsoeError):
 
 class EntsoeApiError(EntsoeError):
     """Raised for network errors, unexpected statuses, or malformed responses."""
+
+
+class EntsoeTimeoutError(EntsoeApiError):
+    """Raised when ENTSO-E does not answer within the request timeout."""
 
 
 @dataclass(frozen=True)
@@ -170,6 +180,12 @@ class EntsoeApiClient:
     def __init__(self, session: aiohttp.ClientSession, api_key: str) -> None:
         self._session = session
         self._api_key = api_key
+        self._timeout_seconds = DEFAULT_TIMEOUT_SECONDS
+
+    @property
+    def timeout_seconds(self) -> int:
+        """The timeout the next request will use, in seconds."""
+        return self._timeout_seconds
 
     async def async_get_prices(
         self, area_code: str, period_start: datetime, period_end: datetime
@@ -184,11 +200,33 @@ class EntsoeApiClient:
         }
         try:
             async with self._session.get(
-                API_URL, params=params, timeout=REQUEST_TIMEOUT
+                API_URL,
+                params=params,
+                timeout=aiohttp.ClientTimeout(total=self._timeout_seconds),
             ) as response:
                 text = await response.text()
-        except (aiohttp.ClientError, TimeoutError) as err:
+        except TimeoutError as err:
+            waited = self._timeout_seconds
+            self._timeout_seconds = min(2 * waited, MAX_TIMEOUT_SECONDS)
+            if self._timeout_seconds != waited:
+                _LOGGER.warning(
+                    "ENTSO-E did not answer within %d s; "
+                    "the next request waits up to %d s",
+                    waited,
+                    self._timeout_seconds,
+                )
+            raise EntsoeTimeoutError(
+                f"ENTSO-E did not answer within {waited} s"
+            ) from err
+        except aiohttp.ClientError as err:
             raise EntsoeApiError(f"Network error contacting ENTSO-E: {err}") from err
+
+        if response.status < 500 and self._timeout_seconds != DEFAULT_TIMEOUT_SECONDS:
+            _LOGGER.info(
+                "ENTSO-E answered again; request timeout back to %d s",
+                DEFAULT_TIMEOUT_SECONDS,
+            )
+            self._timeout_seconds = DEFAULT_TIMEOUT_SECONDS
 
         if response.status in (401, 403):
             raise EntsoeAuthError("ENTSO-E rejected the API key")
