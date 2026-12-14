@@ -14,8 +14,9 @@ DEFAULT_SCAN_INTERVAL = timedelta(hours=1)
 # While tomorrow's prices are missing and due, poll this often instead.
 FAST_SCAN_INTERVAL = timedelta(minutes=15)
 # Tomorrow's prices are due this long before local tomorrow starts: ENTSO-E
-# publishes them around 12:00-12:30 UTC, which is 10-12 hours before local
-# midnight in the European zones (10:00 UTC in Finland, 11:00 UTC in CET).
+# publishes them around midday UTC, about 10-12 hours before local midnight
+# in the European zones (in winter 10:00 UTC in Finland, 11:00 UTC in CET;
+# an hour earlier in summer).
 FAST_POLL_LEAD = timedelta(hours=12)
 
 # Human-readable bidding zone name -> ENTSO-E EIC area code.
