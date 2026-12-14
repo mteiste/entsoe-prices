@@ -8,6 +8,7 @@ from custom_components.entsoe_prices.api import (
     EntsoeApiError,
     EntsoeAuthError,
     EntsoeNoDataError,
+    EntsoeTimeoutError,
     PricePoint,
     _parse_response,
 )
@@ -268,3 +269,85 @@ async def test_async_get_prices_reports_server_error_with_unparseable_body():
             datetime(2026, 12, 9, 23, 0, tzinfo=UTC),
             datetime(2026, 12, 10, 23, 0, tzinfo=UTC),
         )
+
+
+class _QueuedSession:
+    """Answers each get() with the next queued response."""
+
+    def __init__(self, *responses: _FakeResponse) -> None:
+        self._responses = list(responses)
+        self.timeouts: list[float] = []
+
+    def get(self, url: str, params: dict, timeout=None):
+        self.timeouts.append(timeout.total)
+        return self._responses.pop(0)
+
+
+async def _get(client: EntsoeApiClient):
+    return await client.async_get_prices(
+        "10YFI-1--------U",
+        datetime(2026, 10, 5, 22, 0, tzinfo=UTC),
+        datetime(2026, 10, 6, 22, 0, tzinfo=UTC),
+    )
+
+
+async def test_async_get_prices_raises_timeout_error_on_timeout():
+    client = EntsoeApiClient(_QueuedSession(_TimingOutResponse()), "fake-key")
+
+    with pytest.raises(EntsoeTimeoutError) as excinfo:
+        await _get(client)
+
+    assert isinstance(excinfo.value, EntsoeApiError)
+
+
+async def test_timeout_doubles_up_to_cap():
+    session = _QueuedSession(*(_TimingOutResponse() for _ in range(4)))
+    client = EntsoeApiClient(session, "fake-key")
+
+    seen = []
+    for _ in range(4):
+        with pytest.raises(EntsoeTimeoutError):
+            await _get(client)
+        seen.append(client.timeout_seconds)
+
+    assert seen == [60, 120, 120, 120]
+    assert session.timeouts == [30, 60, 120, 120]
+
+
+async def test_timeout_resets_after_reply():
+    session = _QueuedSession(
+        _TimingOutResponse(), _FakeResponse(200, DATA_DOCUMENT_SPARSE_POSITIONS)
+    )
+    client = EntsoeApiClient(session, "fake-key")
+
+    with pytest.raises(EntsoeTimeoutError):
+        await _get(client)
+    await _get(client)
+
+    assert session.timeouts == [30, 60]
+    assert client.timeout_seconds == 30
+
+
+async def test_timeout_resets_after_no_data_reply():
+    session = _QueuedSession(_TimingOutResponse(), _FakeResponse(200, ACK_NO_DATA))
+    client = EntsoeApiClient(session, "fake-key")
+
+    with pytest.raises(EntsoeTimeoutError):
+        await _get(client)
+    with pytest.raises(EntsoeNoDataError):
+        await _get(client)
+
+    assert client.timeout_seconds == 30
+
+
+async def test_server_error_keeps_raised_timeout():
+    session = _QueuedSession(_TimingOutResponse(), _FakeResponse(599, GATEWAY_TIMEOUT_599))
+    client = EntsoeApiClient(session, "fake-key")
+
+    with pytest.raises(EntsoeTimeoutError):
+        await _get(client)
+    with pytest.raises(EntsoeApiError) as excinfo:
+        await _get(client)
+
+    assert not isinstance(excinfo.value, EntsoeTimeoutError)
+    assert client.timeout_seconds == 60

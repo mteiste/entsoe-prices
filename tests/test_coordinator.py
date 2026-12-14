@@ -1,4 +1,5 @@
 """Tests for the ENTSO-E data update coordinator."""
+import logging
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
@@ -337,3 +338,137 @@ async def test_outage_fallback_drops_days_that_are_over(hass):
     result = await coordinator._async_update_data()
 
     assert result == cached
+
+
+LOGGER_NAME = "custom_components.entsoe_prices"
+
+
+async def test_tomorrow_fetch_failure_is_logged_as_warning(hass, caplog):
+    today_points = [_point(h, 10.0) for h in range(24)]
+    client = AsyncMock()
+    client.async_get_prices.side_effect = [today_points, EntsoeApiError("boom")]
+    coordinator = EntsoeDataUpdateCoordinator(hass, client, "10YFI-1--------U")
+
+    await coordinator._async_update_data()
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(
+        "tomorrow" in r.getMessage().lower() and "boom" in r.getMessage() for r in warnings
+    )
+
+
+async def test_tomorrow_not_published_is_not_a_warning(hass, caplog):
+    caplog.set_level(logging.DEBUG, logger=LOGGER_NAME)
+    today_points = [_point(h, 10.0) for h in range(24)]
+    client = AsyncMock()
+    client.async_get_prices.side_effect = [today_points, EntsoeNoDataError("x")]
+    coordinator = EntsoeDataUpdateCoordinator(hass, client, "10YFI-1--------U")
+
+    await coordinator._async_update_data()
+
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any(
+        r.levelno == logging.DEBUG and "tomorrow" in r.getMessage().lower()
+        for r in caplog.records
+    )
+
+
+async def test_incomplete_tomorrow_reply_logged_at_debug(hass, fixed_now, caplog):
+    caplog.set_level(logging.DEBUG, logger=LOGGER_NAME)
+    fixed_now.return_value = datetime(2026, 10, 6, 15, tzinfo=HELSINKI)
+    today_points = [_point(h, 10.0) for h in range(-3, 21)]
+    client = AsyncMock()
+    client.async_get_prices.side_effect = [today_points, [_point(21, 11.0)]]
+    coordinator = EntsoeDataUpdateCoordinator(hass, client, "10YFI-1--------U")
+
+    await coordinator._async_update_data()
+
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any(
+        r.levelno == logging.DEBUG
+        and "tomorrow" in r.getMessage().lower()
+        and "1 " in r.getMessage()
+        for r in caplog.records
+    )
+
+
+FAST = timedelta(minutes=15)
+HOURLY = timedelta(hours=1)
+
+
+def _coordinator(hass, *side_effect):
+    client = AsyncMock()
+    client.async_get_prices.side_effect = list(side_effect)
+    return EntsoeDataUpdateCoordinator(hass, client, "10YFI-1--------U")
+
+
+async def test_fast_polling_while_tomorrow_missing_after_noon(hass):
+    today_points = [_point(h, 10.0) for h in range(24)]
+    coordinator = _coordinator(hass, today_points, EntsoeNoDataError("x"))
+
+    await coordinator._async_update_data()
+
+    assert coordinator.update_interval == FAST
+
+
+async def test_hourly_polling_once_tomorrow_complete(hass):
+    today_points = [_point(h, 10.0) for h in range(24)]
+    tomorrow_points = [_point(h, 12.0) for h in range(24, 48)]
+    coordinator = _coordinator(hass, today_points, tomorrow_points)
+    coordinator.update_interval = FAST
+
+    await coordinator._async_update_data()
+
+    assert coordinator.update_interval == HOURLY
+
+
+async def test_hourly_polling_before_noon_utc(hass, fixed_now):
+    fixed_now.return_value = datetime(2026, 10, 6, 11, 59, tzinfo=UTC)
+    today_points = [_point(h, 10.0) for h in range(24)]
+    coordinator = _coordinator(hass, today_points, EntsoeNoDataError("x"))
+    coordinator.update_interval = FAST
+
+    await coordinator._async_update_data()
+
+    assert coordinator.update_interval == HOURLY
+
+
+async def test_hourly_polling_just_after_local_midnight(hass, fixed_now):
+    # 00:30 in Helsinki is 21:30 UTC: the new "tomorrow" is missing but
+    # won't be published for another ~15 hours.
+    fixed_now.return_value = datetime(2026, 10, 7, 0, 30, tzinfo=HELSINKI)
+    today_points = [_point(h, 10.0) for h in range(21, 45)]
+    coordinator = _coordinator(hass, today_points, EntsoeNoDataError("x"))
+    coordinator.update_interval = FAST
+
+    await coordinator._async_update_data()
+
+    assert coordinator.update_interval == HOURLY
+
+
+async def test_fast_polling_when_tomorrow_fetch_fails(hass):
+    today_points = [_point(h, 10.0) for h in range(24)]
+    coordinator = _coordinator(hass, today_points, EntsoeApiError("boom"))
+
+    await coordinator._async_update_data()
+
+    assert coordinator.update_interval == FAST
+
+
+async def test_fast_polling_with_cached_today(hass):
+    coordinator = _coordinator(hass, EntsoeNoDataError("x"))
+    coordinator.data = [_point(h, 10.0) for h in range(24)]
+
+    await coordinator._async_update_data()
+
+    assert coordinator.update_interval == FAST
+
+
+async def test_failed_update_keeps_interval(hass):
+    coordinator = _coordinator(hass, EntsoeApiError("down"))
+    coordinator.update_interval = FAST
+
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_update_data()
+
+    assert coordinator.update_interval == FAST
